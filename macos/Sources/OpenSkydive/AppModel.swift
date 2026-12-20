@@ -63,9 +63,20 @@ final class AppModel {
             settingsDidChange(from: oldValue)
         }
     }
+    var plannerAPIKey: String {
+        didSet {
+            guard plannerAPIKey != oldValue else { return }
+            do {
+                try SecretFile.save(plannerAPIKey, at: paths.plannerKey)
+            } catch {
+                notice = "Could not save planner key: \(error.localizedDescription)"
+            }
+        }
+    }
 
     private(set) var permissions = Permissions.status()
     private(set) var connection: ConnectionState = .unknown
+    private(set) var plannerConnection: ConnectionState = .unknown
     private(set) var run = RunSnapshot()
     private(set) var framePreview: NSImage?
     private(set) var lastRunDirectory: URL?
@@ -93,6 +104,7 @@ final class AppModel {
     @ObservationIgnored private let store: SettingsStore
     @ObservationIgnored private var active: ActiveRun?
     @ObservationIgnored private var connectionTask: Task<Void, Never>?
+    @ObservationIgnored private var plannerCheckTask: Task<Void, Never>?
     @ObservationIgnored private var permissionTimer: Timer?
     @ObservationIgnored private var controlServer: ControlServer?
     @ObservationIgnored private var whenRunEnds: (() -> Void)?
@@ -102,6 +114,7 @@ final class AppModel {
         paths = AppPaths.standard()
         store = SettingsStore(url: paths.settings)
         settings = store.load()
+        plannerAPIKey = SecretFile.load(at: paths.plannerKey)
         models = ModelCatalog.models(for: hardware)
     }
 
@@ -114,6 +127,7 @@ final class AppModel {
             MainActor.assumeIsolated { AppModel.shared.refreshPermissions() }
         }
         checkConnection()
+        if settings.plannerEnabled { checkPlannerConnection() }
         restartControlServer()
     }
 
@@ -149,6 +163,16 @@ final class AppModel {
             notice = "Could not save settings: \(error.localizedDescription)"
         }
         if settings.motorURL != old.motorURL { checkConnection(after: 0.6) }
+        if settings.plannerEnabled != old.plannerEnabled
+            || settings.plannerURL != old.plannerURL
+            || settings.plannerModel != old.plannerModel {
+            if settings.plannerEnabled {
+                checkPlannerConnection(after: 0.6)
+            } else {
+                plannerCheckTask?.cancel()
+                plannerConnection = .unknown
+            }
+        }
         if settings.localControlEnabled != old.localControlEnabled || settings.localControlPort != old.localControlPort {
             restartControlServer()
         }
@@ -168,6 +192,7 @@ final class AppModel {
 
     func requestAccessibility() {
         Permissions.requestAccessibility()
+        Permissions.openSettings(.accessibility)
     }
 
     func relaunch() {
@@ -205,6 +230,37 @@ final class AppModel {
         }
     }
 
+    func checkPlannerConnection(after delay: Double = 0) {
+        plannerCheckTask?.cancel()
+        guard active == nil else { return }
+        guard settings.plannerEnabled else {
+            plannerConnection = .unknown
+            return
+        }
+        guard let client = PlannerClient(
+            urlString: settings.plannerURL,
+            model: settings.plannerModel,
+            apiKey: plannerAPIKey,
+            maxTokens: settings.plannerMaxTokens
+        ) else {
+            plannerConnection = .failed("Enter a valid http:// or https:// address and a model name.")
+            return
+        }
+        plannerConnection = .checking
+        plannerCheckTask = Task { [weak self] in
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
+            guard !Task.isCancelled else { return }
+            do {
+                let pingMs = try await client.check()
+                guard !Task.isCancelled else { return }
+                self?.plannerConnection = .ready(engine: client.model, pingMs: pingMs)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.plannerConnection = .failed("\(error)")
+            }
+        }
+    }
+
     // MARK: Running
 
     /// Why a run cannot start right now, or nil if it can.
@@ -221,6 +277,14 @@ final class AppModel {
         if MotorClient(urlString: settings.motorURL) == nil {
             return "The model address is not a valid http:// address."
         }
+        if settings.plannerEnabled && PlannerClient(
+            urlString: settings.plannerURL,
+            model: settings.plannerModel,
+            apiKey: plannerAPIKey,
+            maxTokens: settings.plannerMaxTokens
+        ) == nil {
+            return "Check the vision planner address and model name under Models."
+        }
         return nil
     }
 
@@ -234,8 +298,13 @@ final class AppModel {
             return why
         }
         guard let motor = MotorClient(urlString: settings.motorURL) else { return "invalid address" }
+        let planner: PlannerClient? = settings.plannerEnabled
+            ? PlannerClient(urlString: settings.plannerURL, model: settings.plannerModel,
+                            apiKey: plannerAPIKey, maxTokens: settings.plannerMaxTokens)
+            : nil
         notice = nil
         connectionTask?.cancel()
+        plannerCheckTask?.cancel()
         settings.remember(objective: text)
 
         let config = settings.runConfig(objective: text, dryRun: dry)
@@ -246,7 +315,8 @@ final class AppModel {
         lastRunDirectory = directory
 
         let saveFrames = settings.saveFrames
-        let runner = SessionRunner(desktop: desktop, motor: motor, config: config, stop: stop) { [weak self] event in
+        let runner = SessionRunner(desktop: desktop, motor: motor, config: config, stop: stop,
+                                   planner: planner) { [weak self] event in
             trace?.write(event)
             if saveFrames, case .frame(let step, let jpeg) = event {
                 try? jpeg.write(to: directory.appendingPathComponent(String(format: "frame_%05d.jpg", step)))
@@ -374,6 +444,9 @@ final class AppModel {
             "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
             "permissions": ["screen_recording": permissions.screenRecording, "accessibility": permissions.accessibility],
             "motor_url": settings.motorURL,
+            "planner_enabled": settings.plannerEnabled,
+            "planner_url": settings.plannerEnabled ? settings.plannerURL : NSNull(),
+            "planner_model": settings.plannerEnabled ? settings.plannerModel : NSNull(),
             "connection": connectionText,
             "run": [
                 "phase": phase, "objective": run.objective, "dry_run": run.dryRun, "steps": run.steps,

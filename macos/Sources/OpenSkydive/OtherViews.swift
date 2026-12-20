@@ -24,7 +24,7 @@ struct PermissionsView: View {
                     granted: model.permissions.accessibility,
                     symbol: "cursorarrow.click.2",
                     title: "Accessibility",
-                    why: "Lets the model move the pointer, click and type. Not needed for Watch only.",
+                    why: "Lets the model move the pointer, click and type. Not needed for Watch only. Listed as System & App Protection Override on macOS 27.",
                     action: { model.requestAccessibility() })
 
                 Card {

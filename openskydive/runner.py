@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, Optional
 
 from .desktop import Desktop, Executor, encode_jpeg, motor_frame
 from .motor import MotorClient, MotorError
+from .planner import DirectiveBudget, PlannerClient, PlannerError, PlannerReply
 from .protocol import MOTOR_H, MOTOR_W, ActionParseError, parse_action, plan_chunk, thought_signals_done
 
 
@@ -22,6 +23,7 @@ class RunConfig:
     max_steps: int = 0                # 0 = no step limit
     slice_s: float = 0.022            # 6 slices -> 132 ms of motion per chunk
     settle_s: float = 0.045           # let the screen settle before the next frame
+    planner_settle_s: float = 0.35    # let the UI settle before re-querying a planner
     action_only: bool = False
     dry_run: bool = False
     allow_keyboard: bool = True
@@ -62,6 +64,7 @@ def run(
     motor: MotorClient,
     cfg: RunConfig,
     *,
+    planner: Optional[PlannerClient] = None,
     log: Callable[[str], None] = print,
     hint_fn: Optional[Callable[[], Optional[str]]] = None,
     done_fn: Optional[Callable[[], bool]] = None,
@@ -69,9 +72,10 @@ def run(
 ) -> RunResult:
     """Drive ``desktop`` toward ``cfg.objective`` until a stop condition hits.
 
-    ``hint_fn`` returns the current per-step guidance (e.g. from a planner),
-    ``done_fn`` returns True when something external decided the task is done,
-    and ``on_frame`` receives every JPEG sent to the motor.
+    ``planner`` optionally supplies step-by-step directives and decides when the
+    task is complete. ``hint_fn`` returns extra per-step guidance, ``done_fn``
+    returns True when something external decided the task is done, and
+    ``on_frame`` receives every JPEG sent to the motor.
     """
     executor = Executor(
         desktop, slice_s=cfg.slice_s, allow_keyboard=cfg.allow_keyboard, dry_run=cfg.dry_run)
@@ -99,6 +103,8 @@ def run(
     try:
         motor.health()
         motor.reset()
+        if planner is not None:
+            planner.reset()
         sw, sh = desktop.screen_size()
         scale_x, scale_y = sw / MOTOR_W, sh / MOTOR_H
         _write({"event": "start", "objective": cfg.objective, "screen": [sw, sh],
@@ -112,6 +118,9 @@ def run(
         t_start = time.monotonic()
         idle_run = 0
         parse_run = 0
+        plan_turn = 0
+        active_plan: Optional[PlannerReply] = None
+        budget = DirectiveBudget()
 
         while True:
             elapsed = time.monotonic() - t_start
@@ -132,7 +141,44 @@ def run(
             jpeg = encode_jpeg(frame, cfg.jpeg_quality)
             if on_frame is not None:
                 on_frame(jpeg)
-            hint = (hint_fn() if hint_fn is not None else None) or cfg.hint or None
+            if planner is not None and active_plan is None:
+                cursor_norm = (
+                    max(0.0, min(1.0, cursor[0] / max(1, sw))),
+                    max(0.0, min(1.0, cursor[1] / max(1, sh))),
+                )
+                desktop_label = (
+                    f"{desktop.name} (Ctrl sent as Command)"
+                    if getattr(desktop, "ctrl_as_cmd", False)
+                    else desktop.name
+                )
+                decision = planner.plan(
+                    jpeg,
+                    cfg.objective,
+                    step=result.steps,
+                    desktop=desktop_label,
+                    cursor_norm=cursor_norm,
+                )
+                plan_turn += 1
+                log(f"[plan {plan_turn:2d} {elapsed:6.1f}s {decision.latency_ms:4.0f}ms] "
+                    f"{decision.mode} {decision.directive[:160]}")
+                _write({"event": "plan", "turn": plan_turn, "step": result.steps,
+                        "t": round(elapsed, 3), "latency_ms": round(decision.latency_ms, 1),
+                        "mode": decision.mode, "directive": decision.directive,
+                        "hint": decision.hint})
+                if decision.complete:
+                    result.reason = "planner_done"
+                    break
+                if _human_moved(desktop, executor, cfg):
+                    result.reason = "human_input"
+                    break
+                if result.steps > 0:
+                    motor.reset()
+                active_plan = decision
+                budget.reset()
+            hint = ((active_plan.hint if active_plan is not None else None)
+                    or (hint_fn() if hint_fn is not None else None)
+                    or cfg.hint
+                    or None)
             reply = motor.act(jpeg, cfg.objective, hint=hint, action_only=cfg.action_only)
             result.latencies_ms.append(reply.latency_ms)
 
@@ -175,7 +221,16 @@ def run(
             if not completed:
                 result.reason = "aborted"
                 break
-            if cfg.stop_on_done and action.is_noop and thought_signals_done(action.thought):
+            if planner is not None and active_plan is not None:
+                if budget.step(action, plan.mode):
+                    # Release slice-5 holds before pausing for the next frame and planner call.
+                    executor.release_all()
+                    active_plan = None
+                    idle_run = 0
+                    if cfg.planner_settle_s > 0:
+                        time.sleep(cfg.planner_settle_s)
+                    continue
+            elif cfg.stop_on_done and action.is_noop and thought_signals_done(action.thought):
                 result.reason = "model_done"
                 break
             idle_run = idle_run + 1 if action.is_noop else 0
@@ -188,6 +243,8 @@ def run(
         result.reason = "interrupted"
     except MotorError as exc:
         result.reason = f"motor_error: {exc}"
+    except PlannerError as exc:
+        result.reason = f"planner_error: {exc}"
     finally:
         executor.abort.set()
         executor.release_all()

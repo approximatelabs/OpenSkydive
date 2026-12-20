@@ -30,7 +30,7 @@ input. Both are under **System Settings > Privacy & Security**:
 | Permission | Why | What happens without it |
 |---|---|---|
 | **Screen & System Audio Recording** | Capture the screen | macOS silently returns only the wallpaper and menu bar, so the model sees an empty desktop |
-| **Accessibility** | Move the pointer, click, type | Input is ignored |
+| **Accessibility** (listed as **System & App Protection Override** on macOS 27) | Move the pointer, click, type | Input is ignored |
 
 For the app, the permissions belong to OpenSkydive itself and the app walks you
 through them. For the command line harness they belong to the app you launch

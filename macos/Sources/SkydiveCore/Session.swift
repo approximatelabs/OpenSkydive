@@ -50,9 +50,11 @@ public struct RunConfig: Equatable {
     public var maxSteps: Int = 0                 // 0 = no step limit
     public var sliceSeconds: Double = 0.022      // 6 slices -> 132 ms of motion per chunk
     public var settleSeconds: Double = 0.045     // let the screen settle before the next frame
+    public var plannerSettleSeconds: Double = 0.35 // let the UI settle before re-querying a planner
     public var actionOnly: Bool = false
     public var dryRun: Bool = false
     public var allowKeyboard: Bool = true
+    public var ctrlAsCommand: Bool = true
     public var humanStop: Bool = true            // stop when a person moves the pointer
     public var humanStopDistance: Double = 12
     public var idleStopSteps: Int = 25           // consecutive no-op chunks before stopping (0 = never)
@@ -73,10 +75,12 @@ public enum StopReason: Equatable {
     case humanInput
     case modelDone
     case modelIdle
+    case plannerDone
     case parseErrors
     case userStop
     case aborted
     case motorError(String)
+    case plannerError(String)
     case desktopError(String)
 
     /// Stable identifier, as written to the trace.
@@ -87,10 +91,12 @@ public enum StopReason: Equatable {
         case .humanInput: return "human_input"
         case .modelDone: return "model_done"
         case .modelIdle: return "model_idle"
+        case .plannerDone: return "planner_done"
         case .parseErrors: return "parse_errors"
         case .userStop: return "user_stop"
         case .aborted: return "aborted"
         case .motorError(let m): return "motor_error: \(m)"
+        case .plannerError(let m): return "planner_error: \(m)"
         case .desktopError(let m): return "desktop_error: \(m)"
         }
     }
@@ -102,17 +108,19 @@ public enum StopReason: Equatable {
         case .humanInput: return "You took over."
         case .modelDone: return "The model reported that it is finished."
         case .modelIdle: return "The model went idle."
+        case .plannerDone: return "The planner reported that the task is finished."
         case .parseErrors: return "The motor returned too many unreadable replies."
         case .userStop: return "Stopped."
         case .aborted: return "Stopped mid-action."
         case .motorError(let m): return "Motor problem: \(m)"
+        case .plannerError(let m): return "Planner problem: \(m)"
         case .desktopError(let m): return "Desktop problem: \(m)"
         }
     }
 
     public var isFailure: Bool {
         switch self {
-        case .parseErrors, .motorError, .desktopError: return true
+        case .parseErrors, .motorError, .plannerError, .desktopError: return true
         default: return false
         }
     }
@@ -179,6 +187,7 @@ public enum RunEvent {
     case countdown(remaining: Double)
     case control                                   // the loop now owns the pointer
     case frame(step: Int, jpeg: Data)              // what the motor is about to see; not journaled
+    case plan(turn: Int, step: Int, t: Double, latencyMs: Double, mode: String, directive: String, hint: String?)
     case step(StepRecord)
     case parseError(step: Int, t: Double, error: String, raw: String)
     case stop(reason: StopReason, steps: Int, seconds: Double, parseErrors: Int, latencyP50Ms: Double)
@@ -266,6 +275,11 @@ public struct RunSnapshot: Equatable {
             phase = .running
         case .frame:
             break
+        case .plan(_, _, _, _, _, let directive, _):
+            if !directive.isEmpty {
+                lastThought = directive
+                append(.thought, "Plan: \(directive)")
+            }
         case .step(let s):
             steps = s.step + 1
             seconds = s.t
@@ -297,6 +311,7 @@ public struct RunSnapshot: Equatable {
 public final class SessionRunner {
     private let desktop: Desktop
     private let motor: MotorService
+    private let planner: PlannerService?
     private let config: RunConfig
     private let stop: StopSignal
     private let emit: (RunEvent) -> Void
@@ -305,9 +320,10 @@ public final class SessionRunner {
 
     /// `emit` is called from the loop's task, in order.
     public init(desktop: Desktop, motor: MotorService, config: RunConfig, stop: StopSignal,
-                emit: @escaping (RunEvent) -> Void) {
+                planner: PlannerService? = nil, emit: @escaping (RunEvent) -> Void) {
         self.desktop = desktop
         self.motor = motor
+        self.planner = planner
         self.config = config
         self.stop = stop
         self.emit = emit
@@ -342,6 +358,7 @@ public final class SessionRunner {
         do {
             _ = try await motor.health()
             try await motor.reset()
+            planner?.reset()
             let screen = desktop.input.screenSize()
             let scaleX = Double(screen.width) / Double(MotorFrame.width)
             let scaleY = Double(screen.height) / Double(MotorFrame.height)
@@ -362,6 +379,9 @@ public final class SessionRunner {
             started = Self.now()
             var idleRun = 0
             var parseRun = 0
+            var planTurn = 0
+            var activePlan: PlannerReply?
+            var budget = DirectiveBudget()
             if stop.requested == nil { emit(.control) }
 
             loop: while true {
@@ -376,7 +396,24 @@ public final class SessionRunner {
                 let captureMs = (Self.now() - captureStarted) * 1000
                 let step = result.steps
                 emit(.frame(step: step, jpeg: frame.jpeg))
-                let hint = config.hint.isEmpty ? nil : config.hint
+                if let planner, activePlan == nil {
+                    let cx = min(max(Double(frame.cursor.x) / Double(max(1, screen.width)), 0), 1)
+                    let cy = min(max(Double(frame.cursor.y) / Double(max(1, screen.height)), 0), 1)
+                    let desktopLabel = config.ctrlAsCommand ? "\(desktop.name) (Ctrl sent as Command)" : desktop.name
+                    let decision = try await planner.plan(
+                        frameJPEG: frame.jpeg, objective: config.objective, step: step,
+                        desktop: desktopLabel, cursorNorm: (cx, cy))
+                    if let why = stop.requested { result.reason = why; break }
+                    planTurn += 1
+                    emit(.plan(turn: planTurn, step: step, t: elapsed, latencyMs: decision.latencyMs,
+                               mode: decision.mode, directive: decision.directive, hint: decision.hint))
+                    if decision.complete { result.reason = .plannerDone; break }
+                    if humanMoved() { result.reason = .humanInput; break }
+                    if result.steps > 0 { try await motor.reset() }
+                    activePlan = decision
+                    budget.reset()
+                }
+                let hint = activePlan?.hint ?? (config.hint.isEmpty ? nil : config.hint)
                 let reply = try await motor.act(frameJPEG: frame.jpeg, objective: config.objective,
                                                 hint: hint, actionOnly: config.actionOnly)
                 result.latenciesMs.append(reply.latencyMs)
@@ -410,7 +447,18 @@ public final class SessionRunner {
                     raw: String(reply.text.prefix(400)), summary: action.summary)))
 
                 if !completed { result.reason = stop.requested ?? .aborted; break }
-                if config.stopOnDone && action.isNoop && thoughtSignalsDone(action.thought) {
+                if planner != nil, activePlan != nil {
+                    if budget.step(action: action, mode: plan.mode) {
+                        // Release slice-5 holds before pausing for the next frame and planner call.
+                        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                            executorQueue.async { executor.releaseAll(); cont.resume() }
+                        }
+                        activePlan = nil
+                        idleRun = 0
+                        await sleep(config.plannerSettleSeconds)
+                        continue
+                    }
+                } else if config.stopOnDone && action.isNoop && thoughtSignalsDone(action.thought) {
                     result.reason = .modelDone
                     break
                 }
@@ -422,6 +470,8 @@ public final class SessionRunner {
             result.reason = stop.requested ?? .desktopError(error.description)
         } catch let error as MotorError {
             result.reason = stop.requested ?? .motorError(error.description)
+        } catch let error as PlannerError {
+            result.reason = stop.requested ?? .plannerError(error.description)
         } catch {
             result.reason = stop.requested ?? .motorError("\(error)")
         }
@@ -470,6 +520,10 @@ public final class TraceWriter {
         case .start(let objective, let screen, let desktop, let dryRun, let actionOnly):
             return ["event": "start", "objective": objective, "screen": screen, "desktop": desktop,
                     "dry_run": dryRun, "action_only": actionOnly]
+        case .plan(let turn, let step, let t, let latencyMs, let mode, let directive, let hint):
+            return ["event": "plan", "turn": turn, "step": step, "t": round(t, 3),
+                    "latency_ms": round(latencyMs, 1), "mode": mode, "directive": directive,
+                    "hint": hint ?? NSNull()]
         case .step(let s):
             return ["event": "step", "step": s.step, "t": round(s.t, 3), "latency_ms": round(s.latencyMs, 1),
                     "capture_ms": round(s.captureMs, 1), "cursor": s.cursor, "mode": s.mode, "dx": s.dx, "dy": s.dy, "wheel": s.wheel,

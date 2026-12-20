@@ -339,9 +339,97 @@ do {
             && partial?.localControlEnabled == false && partial?.saveFrames == false, "missing keys take their defaults")
     settings.maxSeconds = 30
     settings.actionOnly = true
+    settings.plannerEnabled = true
+    settings.plannerURL = "http://planner-box:8080/v1"
+    settings.plannerModel = "vision-model"
     let cfg = settings.runConfig(objective: "go", dryRun: true)
     check(cfg.objective == "go" && cfg.dryRun && cfg.maxSeconds == 30 && cfg.actionOnly && cfg.jpegQuality == 78, "settings produce the run configuration")
+    let keyURL = dir.appendingPathComponent("planner.key")
+    try? SecretFile.save("test-secret", at: keyURL)
+    check(SecretFile.load(at: keyURL) == "test-secret", "secret file round-trips")
+    try? store.save(settings)
+    let rawSettings = (try? String(contentsOf: store.url, encoding: .utf8)) ?? ""
+    check(!rawSettings.contains("test-secret"), "planner key is never stored in settings.json")
+    try? SecretFile.save("", at: keyURL)
+    check(!FileManager.default.fileExists(atPath: keyURL.path), "empty secret removes the key file")
     try? FileManager.default.removeItem(at: dir)
+}
+
+// --- planner ----------------------------------------------------------------
+final class ScriptedPlanner: PlannerService {
+    var replies: [PlannerReply]
+    var resets = 0
+    var calls = 0
+    var failAt: Int?
+    init(_ replies: [PlannerReply]) { self.replies = replies }
+    func reset() { resets += 1 }
+    func plan(frameJPEG: Data, objective: String, step: Int, desktop: String,
+              cursorNorm: (x: Double, y: Double)?) async throws -> PlannerReply {
+        let index = calls
+        calls += 1
+        if failAt == index { throw PlannerError("scripted planner failure") }
+        return index < replies.count ? replies[index] : PlannerReply(mode: "DONE_QUIET", directive: "done", complete: true)
+    }
+}
+
+do {
+    check(PlannerClient.chatCompletionsURL(from: "http://127.0.0.1:8080")?.absoluteString
+            == "http://127.0.0.1:8080/v1/chat/completions", "planner URL adds /v1/chat/completions")
+    check(PlannerClient.chatCompletionsURL(from: "http://127.0.0.1:8080/v1/")?.absoluteString
+            == "http://127.0.0.1:8080/v1/chat/completions", "planner URL trims trailing slash")
+    check(PlannerClient.chatCompletionsURL(from: "ftp://host/v1") == nil, "planner URL rejects non-HTTP schemes")
+
+    let act = try? PlannerClient.parseHandoff(["mode": "ACT", "directive": "Click Save", "point": [0.25, 0.5]])
+    check(act?.hint == "Next step: Click Save | Target location: (25% from left, 50% from top)", "handoff ACT formats hint")
+    let badBool = (try? PlannerClient.parseHandoff(["mode": "ACT", "directive": "go", "point": [NSNumber(value: true), 0.5]])) == nil
+    let badPair = (try? PlannerClient.parseHandoff(["mode": "DONE_QUIET", "directive": "done", "complete": false])) == nil
+    let badDonePt = (try? PlannerClient.parseHandoff(["mode": "DONE_QUIET", "directive": "done", "point": [0.5, 0.5]])) == nil
+    check(badBool && badPair && badDonePt, "handoff validation rejects booleans and contradictory payloads")
+
+    var budget = DirectiveBudget(maxSteps: 6, maxTypedChunks: 12)
+    check(!budget.step(action: action(0, 0, [["a"]]), mode: .moveOrKey), "typing continues across chunks")
+    check(budget.step(action: action(0, 0, [["enter"]]), mode: .moveOrKey), "enter spends directive")
+    budget.reset()
+    check(budget.step(action: Action(dx: 0, dy: 0, keys: [], thought: "Done. DONE"), mode: .moveOrKey),
+          "motor DONE ends current directive")
+
+    var cfg = RunConfig(objective: "Save the file")
+    cfg.countdownSeconds = 0
+    cfg.sliceSeconds = 0
+    cfg.settleSeconds = 0
+    cfg.plannerSettleSeconds = 0
+    let desktop = FakeDesktop()
+    let motor = ScriptedMotor([
+        chunk("10 0 0", ["", "", "", "", "", " LB"]),
+        chunk("0 0 0", thought: "Clicked. DONE"),
+    ])
+    let planner = ScriptedPlanner([
+        PlannerReply(mode: "ACT", directive: "Click Save", point: [0.5, 0.5]),
+        PlannerReply(mode: "ACT", directive: "Confirm saved"),
+        PlannerReply(mode: "DONE_QUIET", directive: "Saved", complete: true),
+    ])
+    let stop = StopSignal()
+    var events: [RunEvent] = []
+    let runner = SessionRunner(desktop: desktop, motor: motor, config: cfg, stop: stop, planner: planner) { events.append($0) }
+    let result = await runner.run()
+    check(result.reason == .plannerDone && result.steps == 2 && planner.calls == 3 && planner.resets == 1,
+          "planner loop finishes on DONE_QUIET")
+    check(motor.resets == 2, "motor resets for each new directive")
+    let buttonEvents = desktop.device.events.filter { $0.hasPrefix("button") }
+    check(buttonEvents.count == 2 && buttonEvents.last?.hasPrefix("button LMB up") == true,
+          "slice-5 hold released immediately after directive")
+    let planRecords = events.compactMap { TraceWriter.record(for: $0) }.filter { $0["event"] as? String == "plan" }
+    check(planRecords.count == 3, "trace records plan events")
+
+    let failPlanner = ScriptedPlanner([])
+    failPlanner.failAt = 0
+    var failEvents: [RunEvent] = []
+    let failRunner = SessionRunner(desktop: FakeDesktop(), motor: ScriptedMotor([]), config: cfg,
+                                   stop: StopSignal(), planner: failPlanner) { failEvents.append($0) }
+    let failResult = await failRunner.run()
+    var sawPlannerError = false
+    if case .plannerError = failResult.reason { sawPlannerError = true }
+    check(sawPlannerError && failResult.reason.isFailure, "planner failure stops run cleanly")
 }
 
 // --- frame ------------------------------------------------------------------

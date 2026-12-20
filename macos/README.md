@@ -63,7 +63,8 @@ the screen directly; choose Allow. macOS repeats that question from time to
 time.
 
 **3. Allow it to move the pointer and type.** Click Allow and switch
-OpenSkydive on under Accessibility. This one applies at once.
+OpenSkydive on under Accessibility (listed as System & App Protection Override
+on macOS 27). This one applies at once.
 
 **4. Give it a goal.** Type what you want done and press Return.
 
@@ -130,9 +131,18 @@ And what goes wrong:
 Everything is under `~/Library/Application Support/OpenSkydive/`:
 
 - `settings.json`: your settings.
+- `planner.key`: optional vision planner API key (mode `0600`), only created if you enter one.
 - `runs/<date-time>/trace.jsonl`: one line per decision for each run, in the
   same format as the command line harness. Attach it to a bug report.
 - `runs/<date-time>/frame_*.jpg`: only if you turned frame keeping on.
+
+## Optional vision planner
+
+Under **Models**, enable **Use a vision planner** to pair the motor with any
+OpenAI-compatible vision endpoint (local vLLM, SGLang, LM Studio, or an API)
+for multi-step tasks. When enabled, screen frames are sent to both the motor
+and the planner endpoint. The planner API key is stored in `planner.key`
+(mode `0600`), never in `settings.json`.
 
 ## Control from scripts
 

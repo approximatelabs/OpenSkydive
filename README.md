@@ -39,11 +39,12 @@ There are two pieces to run:
 
 They can be the same machine or two machines. The harness comes in three forms:
 
-- **`openskydive` CLI** (this page): the motor alone. One command, one goal, no other models.
-  The quickest way to see the model work.
-- **The Mac app** ([`macos/`](macos/)): the motor alone, as a native app for a Mac that reaches a
-  GPU machine over the network. It walks you through the macOS permissions, shows when it is in
-  control, and hands control back when you touch the mouse or keyboard.
+- **`openskydive` CLI** (this page): one command, one goal, optionally paired with any
+  OpenAI-compatible vision planner. The quickest way to see the model work.
+- **The Mac app** ([`macos/`](macos/)): a native app for a Mac that reaches a GPU machine over
+  the network, with an optional OpenAI-compatible vision planner. It walks you through the macOS
+  permissions, shows when it is in control, and hands control back when you touch the mouse or
+  keyboard.
 - **The full runtime** ([`affordance/`](affordance/)): the motor plus a planner model that watches
   and decides when a goal is met, plus a voice lane, so you can speak goals and say "stop". This is
   what the demos use. See [Talk to it](#talk-to-it-the-full-runtime).
@@ -156,6 +157,10 @@ Useful flags (`openskydive run --help` lists all of them):
 | `--no-keyboard` | Mouse only; ignore key presses |
 | `--max-seconds N` | Time limit (default 120) |
 | `--motor-url URL` | Motor address (default `http://127.0.0.1:19891`, or `$OPENSKYDIVE_MOTOR_URL`) |
+| `--planner-url URL` | Optional OpenAI-compatible vision planner URL (or `$OPENSKYDIVE_PLANNER_URL`) |
+| `--planner-model NAME` | Planner model name (or `$OPENSKYDIVE_PLANNER_MODEL`) |
+| `--planner-api-key-env VAR` | Env var holding the planner API key (default `OPENSKYDIVE_PLANNER_API_KEY`, falls back to `OPENAI_API_KEY`) |
+| `--planner-max-tokens N` | Max completion tokens per planner turn (default `4096`) |
 | `--hint "Next step: ..."` | Extra guidance sent with every frame |
 | `--action-only` | Skip the model's short "thoughts" (a bit faster) |
 | `--save-frames` | Save every frame sent to the motor next to the trace |

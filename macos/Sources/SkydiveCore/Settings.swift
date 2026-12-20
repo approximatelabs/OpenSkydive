@@ -7,8 +7,14 @@ public struct AppSettings: Codable, Equatable {
 
     public var schemaVersion = AppSettings.currentSchema
 
-    /// Where the motor model runs. The app sends screen frames only here.
+    /// Where the motor model runs. The app sends screen frames here.
     public var motorURL = "http://127.0.0.1:19891"
+
+    /// Optional OpenAI-compatible vision planner. API keys live in `AppPaths.plannerKey`, never here.
+    public var plannerEnabled = false
+    public var plannerURL = "http://127.0.0.1:8080/v1"
+    public var plannerModel = ""
+    public var plannerMaxTokens = PlannerClient.defaultMaxTokens
 
     public var maxSeconds = 120.0
     public var countdownSeconds = 3.0
@@ -35,7 +41,8 @@ public struct AppSettings: Codable, Equatable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, motorURL, maxSeconds, countdownSeconds, allowKeyboard, ctrlAsCommand
+        case schemaVersion, motorURL, plannerEnabled, plannerURL, plannerModel, plannerMaxTokens
+        case maxSeconds, countdownSeconds, allowKeyboard, ctrlAsCommand
         case stopOnHumanInput, actionOnly, saveFrames, localControlEnabled, localControlPort, recentObjectives
     }
 
@@ -45,6 +52,10 @@ public struct AppSettings: Codable, Equatable {
         let d = AppSettings()
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? d.schemaVersion
         motorURL = try c.decodeIfPresent(String.self, forKey: .motorURL) ?? d.motorURL
+        plannerEnabled = try c.decodeIfPresent(Bool.self, forKey: .plannerEnabled) ?? d.plannerEnabled
+        plannerURL = try c.decodeIfPresent(String.self, forKey: .plannerURL) ?? d.plannerURL
+        plannerModel = try c.decodeIfPresent(String.self, forKey: .plannerModel) ?? d.plannerModel
+        plannerMaxTokens = try c.decodeIfPresent(Int.self, forKey: .plannerMaxTokens) ?? d.plannerMaxTokens
         maxSeconds = try c.decodeIfPresent(Double.self, forKey: .maxSeconds) ?? d.maxSeconds
         countdownSeconds = try c.decodeIfPresent(Double.self, forKey: .countdownSeconds) ?? d.countdownSeconds
         allowKeyboard = try c.decodeIfPresent(Bool.self, forKey: .allowKeyboard) ?? d.allowKeyboard
@@ -71,6 +82,7 @@ public struct AppSettings: Codable, Equatable {
         cfg.maxSeconds = maxSeconds
         cfg.countdownSeconds = countdownSeconds
         cfg.allowKeyboard = allowKeyboard
+        cfg.ctrlAsCommand = ctrlAsCommand
         cfg.humanStop = stopOnHumanInput
         cfg.actionOnly = actionOnly
         cfg.dryRun = dryRun
@@ -91,6 +103,7 @@ public struct AppPaths {
     }
 
     public var settings: URL { root.appendingPathComponent("settings.json") }
+    public var plannerKey: URL { root.appendingPathComponent("planner.key") }
     public var controlToken: URL { root.appendingPathComponent("control.token") }
     public var runs: URL { root.appendingPathComponent("runs", isDirectory: true) }
 
@@ -121,5 +134,27 @@ public final class SettingsStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try encoder.encode(settings).write(to: url, options: .atomic)
+    }
+}
+
+/// Reads and writes a single-line secret (such as a planner API key) with 0600 permissions.
+public enum SecretFile {
+    public static func load(at url: URL) -> String {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func save(_ secret: String, at url: URL) throws {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            return
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: url.path, contents: Data((trimmed + "\n").utf8),
+                                       attributes: [.posixPermissions: 0o600])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }

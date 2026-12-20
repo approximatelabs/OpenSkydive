@@ -12,19 +12,43 @@ from typing import List, Optional
 from . import __version__
 from .desktop import DesktopError, encode_jpeg, motor_frame, open_desktop
 from .motor import MotorClient, MotorError
+from .planner import DEFAULT_PLANNER_MAX_TOKENS, PlannerClient, PlannerError
 from .protocol import ActionParseError, parse_action
 from .runner import RunConfig, describe_stop, run
 
 DEFAULT_MOTOR_URL = "http://127.0.0.1:19891"
+DEFAULT_PLANNER_KEY_ENV = "OPENSKYDIVE_PLANNER_API_KEY"
 
 
 def _motor_url(args: argparse.Namespace) -> str:
     return args.motor_url or os.environ.get("OPENSKYDIVE_MOTOR_URL") or DEFAULT_MOTOR_URL
 
 
+def _build_planner(args: argparse.Namespace) -> Optional[PlannerClient]:
+    url = args.planner_url or os.environ.get("OPENSKYDIVE_PLANNER_URL") or ""
+    model = args.planner_model or os.environ.get("OPENSKYDIVE_PLANNER_MODEL") or ""
+    if not url:
+        return None
+    if not model:
+        raise PlannerError("set --planner-model (or OPENSKYDIVE_PLANNER_MODEL) with --planner-url")
+    key_env = args.planner_api_key_env or DEFAULT_PLANNER_KEY_ENV
+    api_key = os.environ.get(key_env, "")
+    if not api_key and key_env == DEFAULT_PLANNER_KEY_ENV:
+        api_key = os.environ.get("OPENAI_API_KEY", "")
+    return PlannerClient(url, model, api_key=api_key, max_tokens=args.planner_max_tokens)
+
+
 def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--motor-url", default=None,
                    help=f"motor server URL (env OPENSKYDIVE_MOTOR_URL, default {DEFAULT_MOTOR_URL})")
+    p.add_argument("--planner-url", default=None,
+                   help="optional OpenAI-compatible vision planner URL (env OPENSKYDIVE_PLANNER_URL)")
+    p.add_argument("--planner-model", default=None,
+                   help="planner model name (env OPENSKYDIVE_PLANNER_MODEL)")
+    p.add_argument("--planner-api-key-env", default=DEFAULT_PLANNER_KEY_ENV,
+                   help=f"environment variable holding the planner API key (default {DEFAULT_PLANNER_KEY_ENV})")
+    p.add_argument("--planner-max-tokens", type=int, default=DEFAULT_PLANNER_MAX_TOKENS,
+                   help=f"max completion tokens per planner turn (default {DEFAULT_PLANNER_MAX_TOKENS})")
     p.add_argument("--display", default=None,
                    help="X11 display to control, e.g. :99 for a sandbox (Linux only; default $DISPLAY)")
     p.add_argument("--no-ctrl-as-cmd", action="store_true",
@@ -141,6 +165,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if desktop is not None:
             desktop.close()
 
+    if args.planner_url or os.environ.get("OPENSKYDIVE_PLANNER_URL"):
+        try:
+            planner = _build_planner(args)
+            if planner is not None:
+                latency_ms = planner.check()
+                check("planner server", True, f"{planner.endpoint} model={planner.model} ({latency_ms:.0f} ms)")
+        except PlannerError as exc:
+            check("planner server", False, str(exc))
+
     print("All checks passed." if ok else "Some checks failed.")
     return 0 if ok else 1
 
@@ -171,6 +204,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"error: {exc}\nRun `openskydive doctor` for setup help.", file=sys.stderr)
         desktop.close()
         return 2
+    try:
+        planner = _build_planner(args)
+    except PlannerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        desktop.close()
+        return 2
 
     run_dir: Optional[Path] = None
     if not args.no_trace:
@@ -194,16 +233,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     sw, sh = desktop.screen_size()
     print(f"Objective: {cfg.objective}")
-    print(f"Desktop: {desktop.name} {sw}x{sh}   Motor: {motor.url}"
+    planner_info = f"   Planner: {planner.model} ({planner.endpoint})" if planner is not None else ""
+    print(f"Desktop: {desktop.name} {sw}x{sh}   Motor: {motor.url}{planner_info}"
           + ("   [DRY RUN: no input will be sent]" if cfg.dry_run else ""))
     try:
-        result = run(desktop, motor, cfg)
+        result = run(desktop, motor, cfg, planner=planner)
     finally:
         desktop.close()
     print(describe_stop(result))
     if run_dir is not None:
         print(f"  trace: {run_dir / 'trace.jsonl'}")
-    return 0 if not result.reason.startswith("motor_error") else 1
+    return 0 if not result.reason.startswith(("motor_error", "planner_error")) else 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:

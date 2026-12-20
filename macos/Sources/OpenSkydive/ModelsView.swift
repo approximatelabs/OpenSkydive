@@ -15,7 +15,7 @@ struct ModelsView: View {
             VStack(alignment: .leading, spacing: 18) {
                 PaneHeader(
                     title: "Models",
-                    subtitle: "OpenSkydive runs on open models that you run yourself. Screen frames go only to the address you set here: there is no cloud service and no account.")
+                    subtitle: "OpenSkydive drives the motor server you configure here, and can optionally pair it with any OpenAI-compatible vision planner. Screen frames go only to the addresses you set.")
 
                 Card {
                     HStack(spacing: 12) {
@@ -30,6 +30,8 @@ struct ModelsView: View {
                 ForEach(model.models) { entry in
                     ModelCard(entry: entry)
                 }
+
+                PlannerCard()
             }
             .padding(24)
             .frame(maxWidth: 760, alignment: .leading)
@@ -127,6 +129,72 @@ struct RuntimeRow: View {
         switch model.connection {
         case .ready(_, let ping):
             StatusDot(level: .good, text: String(format: "Connected. The server answered in %.0f ms.", ping))
+        case .checking:
+            StatusDot(level: .pending, text: "Checking…")
+        case .failed(let why):
+            StatusDot(level: .bad, text: why)
+        case .unknown:
+            StatusDot(level: .off, text: "Not checked yet.")
+        }
+    }
+}
+
+/// Optional OpenAI-compatible vision planner paired with the fast motor.
+struct PlannerCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: $model.settings.plannerEnabled) {
+                    Text("Use a vision planner").font(.headline)
+                }
+                Text("Pairs the motor with any OpenAI-compatible vision endpoint (local vLLM, SGLang, LM Studio, or an API) for multi-step goals. Frames are also sent to this address when enabled.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if model.settings.plannerEnabled {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("Base URL").frame(width: 84, alignment: .leading).foregroundStyle(.secondary)
+                            TextField("http://127.0.0.1:8080/v1", text: $model.settings.plannerURL)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.body, design: .monospaced))
+                                .autocorrectionDisabled()
+                            Button("Check") { model.checkPlannerConnection() }
+                        }
+                        HStack(spacing: 8) {
+                            Text("Model").frame(width: 84, alignment: .leading).foregroundStyle(.secondary)
+                            TextField("model-name", text: $model.settings.plannerModel)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.body, design: .monospaced))
+                                .autocorrectionDisabled()
+                        }
+                        HStack(spacing: 8) {
+                            Text("API key").frame(width: 84, alignment: .leading).foregroundStyle(.secondary)
+                            SecureField("Optional (saved in planner.key, mode 0600)", text: $model.plannerAPIKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        HStack(spacing: 8) {
+                            Text("Max tokens").frame(width: 84, alignment: .leading).foregroundStyle(.secondary)
+                            TextField("4096", value: $model.settings.plannerMaxTokens, format: .number.grouping(.never))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 100)
+                            Spacer()
+                        }
+                        plannerStatus
+                    }
+                    .font(.callout)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var plannerStatus: some View {
+        switch model.plannerConnection {
+        case .ready(let name, let ping):
+            StatusDot(level: .good, text: String(format: "Connected (%@) in %.0f ms.", name, ping))
         case .checking:
             StatusDot(level: .pending, text: "Checking…")
         case .failed(let why):
