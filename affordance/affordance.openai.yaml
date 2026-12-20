@@ -1,0 +1,29 @@
+# Optional Lane 2 planner for a streaming Chat Completions server with image
+# input and structured tool calls. It receives desktop keyframes and the goal.
+# Follow the manual launch instructions in README.md and set SKYDIVE_OBJECTIVE
+# before starting (the manual runtime starts acting immediately).
+#
+#   PLANNER_BASE_URL=http://127.0.0.1:8080/v1 PLANNER_MODEL=my-vision-model \
+#     affordance serve . -f affordance.sash.yaml -f affordance.openai.yaml \
+#       --listen 127.0.0.1:8896 --control ./openskydive.sock
+#
+# For bearer authentication, export PLANNER_API_KEY and append
+#   --set models.deepseek_v41.key_env=PLANNER_API_KEY
+
+models:
+  # Root mounts the planner by this binding name. Clear the inherited native
+  # template options and let the server tokenize the messages.
+  deepseek_v41:
+    kind: chat
+    url: ${PLANNER_BASE_URL}
+    model: ${PLANNER_MODEL}
+    template: messages
+    template_options: null
+    tokenizer: null
+    # The server knows the image token cost. SlowBrain bounds history by turns.
+    context: "none"
+
+instances:
+  "[0]":
+    props:
+      escalate_think: false
