@@ -163,6 +163,23 @@ Useful flags (`openskydive run --help` lists all of them):
 Each run writes `openskydive-runs/<timestamp>/trace.jsonl` with every decision
 and the model's raw output. Attach it when you report a problem.
 
+### Archive saved frames (optional)
+
+After a run with `--save-frames`, you can pack the JPEGs separately from
+`trace.jsonl`. The offline tool leaves the originals in place. It stores a
+full JPEG every 12 steps and uses that JPEG as a Zstandard dictionary for
+nearby frames. Reading a step restores the exact bytes sent to the motor.
+
+```bash
+python -m pip install zstandard
+python tools/frame_archive.py pack openskydive-runs/RUN_DIRECTORY frames.zip
+python tools/frame_archive.py read frames.zip 0 first.jpg
+```
+
+Use the tool to read individual steps, including compressed `.jpg.zst`
+entries. Only open archives you trust. The archive contains sensitive
+screenshots and is unencrypted.
+
 ## Talk to it: the full runtime
 
 With the motor server running, the three-model runtime adds a planner and local speech
